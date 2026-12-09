@@ -559,22 +559,42 @@ public partial class StatisticsView : UserControl
 
         var syncService = ServiceContainer.GetService<SongSyncService>();
 
+        // Wildcard patterns are the simple option; regular expressions are offered for the cases where
+        // the varying part cannot be described with a single "*" (alternations, repetition, ...).
+        bool useRegex = await GetMessageBox().AskYesNoAsync("Bulk rename",
+            "Treat the patterns as regular expressions?\n\n" +
+            "No  = simple wildcard (\"*\" matches any text), e.g. \"Artist - * - Album\"\n" +
+            "Yes = .NET regular expressions (replacement may use $1, ${name}, ...), e.g. \"^Artist - (.*) - Album$\"");
+        List<string> selectedTitles = songs.Select(song => song.Name).ToList();
+
         // Pre-fill the search pattern with the common prefix/suffix of the selected titles, so a quick
         // common rename ("Artist - * - Album") usually only needs the replacement pattern typed.
-        string suggestedFind = BulkRenamePattern.SuggestFindPattern(songs.Select(song => song.Name).ToList());
+        string suggestedFind = useRegex
+            ? BulkRenamePattern.SuggestRegexPattern(selectedTitles)
+            : BulkRenamePattern.SuggestFindPattern(selectedTitles);
         string findPattern = await GetMessageBox().GetTextAsync(
-            "Bulk rename: search pattern\n\nUse \"*\" as wildcard for the part that changes, e.g. \"Artist - * - Album\"",
+            useRegex
+                ? "Bulk rename: search pattern (regular expression)\n\nThe pattern is matched against the song title; capture groups are available to the replacement"
+                : "Bulk rename: search pattern\n\nUse \"*\" as wildcard for the part that changes, e.g. \"Artist - * - Album\"",
             initialText: suggestedFind);
         if (string.IsNullOrEmpty(findPattern))
             return;
         string replacePattern = await GetMessageBox().GetTextAsync(
-            "Bulk rename: replacement\n\nUse \"*\" to keep the wildcard part, e.g. \"Album - *\"");
-        string? patternError = BulkRenamePattern.Validate(findPattern, replacePattern);
+            useRegex
+                ? "Bulk rename: replacement (regular expression)\n\nUse $1, $2, ${name}, ... to insert captured groups"
+                : "Bulk rename: replacement\n\nUse \"*\" to keep the wildcard part, e.g. \"Album - *\"");
+        string? patternError = useRegex
+            ? BulkRenamePattern.ValidateRegex(findPattern, replacePattern)
+            : BulkRenamePattern.Validate(findPattern, replacePattern);
         if (patternError != null)
         {
             GetMessageBox().Show("Cant bulk rename", patternError);
             return;
         }
+
+        Func<string, string?> applyPattern = useRegex
+            ? title => BulkRenamePattern.ApplyRegex(title, findPattern, replacePattern)
+            : title => BulkRenamePattern.Apply(title, findPattern, replacePattern);
 
         // Resolve the selected entries and compute their new file names up front, so entries that do not
         // match the pattern or would produce invalid names are reported before anything changes.
@@ -592,7 +612,7 @@ public partial class StatisticsView : UserControl
                     continue;
                 }
 
-                if (BulkRenamePattern.Apply(Path.GetFileNameWithoutExtension(row.Name), findPattern, replacePattern) is not { } rawTitle)
+                if (applyPattern(Path.GetFileNameWithoutExtension(row.Name)) is not { } rawTitle)
                 {
                     skipped.Add($"\"{song.Name}\": does not match the pattern");
                     continue;
