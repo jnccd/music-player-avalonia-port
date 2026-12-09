@@ -15,6 +15,7 @@ using MusicPlayerAvaloniaPort.Persistence.Configuration;
 using MusicPlayerAvaloniaPort.Services.Song;
 using MusicPlayerAvaloniaPort.ViewModels;
 using MusicPlayerAvaloniaPort.Services.Infrastructure;
+using MusicPlayerSyncInterface;
 using MusicPlayerSyncInterface.DTOs;
 
 namespace MusicPlayerAvaloniaPort.Views.Statistics;
@@ -41,6 +42,23 @@ public partial class StatisticsView : UserControl
 
     StatisticsSongViewModel? SelectedSong => dataGrid?.SelectedItem as StatisticsSongViewModel;
     MessageBox GetMessageBox() => new((ex) => Console.WriteLine(ex), window, this);
+
+    // All songs whose rows are currently selected in the grid. The bulk operations work on these; a
+    // single selected row makes a bulk operation behave like the corresponding single operation.
+    List<StatisticsSongViewModel> GetSelectedSongs() =>
+        dataGrid?.SelectedItems?.OfType<StatisticsSongViewModel>()
+            .GroupBy(song => song.SongId)
+            .Select(group => group.First())
+            .ToList()
+        ?? [];
+
+    // Loads the database entry of a selected song row (a detached snapshot; the per-entry operations
+    // resolve the row again in their own context).
+    UpvotedSong? LoadUpvotedSong(Guid songId)
+    {
+        using var dbContext = dbWrapper.GetContext();
+        return dbContext.DumpUpvotedSongs().FirstOrDefault(x => x.SongId == songId);
+    }
 
     public StatisticsView()
     {
@@ -218,7 +236,8 @@ public partial class StatisticsView : UserControl
     }
 
     // Shows/hides context menu entries that only make sense for the row that is currently playing
-    // ("Open in Browser with timestamp" jumps to the current playback position of that very song).
+    // ("Open in Browser with timestamp" jumps to the current playback position of that very song), and
+    // keeps the bulk entries in sync with the current row selection.
     private void StatisticsContextMenu_Opening(object? sender, System.ComponentModel.CancelEventArgs e)
     {
         if (sender is not ContextMenu menu)
@@ -230,6 +249,23 @@ public partial class StatisticsView : UserControl
             var selectedSong = SelectedSong;
             timestampMenuItem.IsVisible =
                 selectedSong != null && selectedSong.SongId == songPlaybackService.CurrentlyPlaying?.UpvotedSongId;
+        }
+
+        // The bulk operations work on all selected rows; show how many are selected and disable them for
+        // an empty selection.
+        int selectedCount = GetSelectedSongs().Count;
+        string songsLabel = selectedCount == 1 ? "1 Song" : $"{selectedCount} Songs";
+        var bulkRenameMenuItem = menu.Items.OfType<MenuItem>().FirstOrDefault(item => item.Name == "BulkRenameMenuItem");
+        if (bulkRenameMenuItem != null)
+        {
+            bulkRenameMenuItem.Header = $"Bulk Rename {songsLabel}";
+            bulkRenameMenuItem.IsEnabled = selectedCount > 0;
+        }
+        var bulkDeleteMenuItem = menu.Items.OfType<MenuItem>().FirstOrDefault(item => item.Name == "BulkDeleteMenuItem");
+        if (bulkDeleteMenuItem != null)
+        {
+            bulkDeleteMenuItem.Header = $"Bulk Delete {songsLabel}";
+            bulkDeleteMenuItem.IsEnabled = selectedCount > 0;
         }
     }
 
@@ -392,124 +428,32 @@ public partial class StatisticsView : UserControl
         if (SelectedSong is not { } song)
             return;
 
-        var syncService = ServiceContainer.GetService<SongSyncService>();
-
         if (songPlaybackService.CurrentlyPlaying?.UpvotedSongId == song.SongId)
         {
             GetMessageBox().Show("Cant delete song", "You cant play a file and delete it at the same time!");
             return;
         }
 
-        // Resolve the database entry (its Name is the file name including the extension)
-        UpvotedSong? upvotedSong;
-        using (var dbContext = dbWrapper.GetContext())
-        {
-            upvotedSong = dbContext.DumpUpvotedSongs().FirstOrDefault(x => x.SongId == song.SongId);
-        }
+        var upvotedSong = LoadUpvotedSong(song.SongId);
         if (upvotedSong == null)
         {
             GetMessageBox().Show("Cant delete song", "The database entry for this song was not found anymore!");
             return;
         }
 
-        string songName = upvotedSong.Name;
-        Guid targetSongId = upvotedSong.SongId;
-
-        if (!await GetMessageBox().AskYesNoAsync("Delete Entry", $"Do you really want to delete \"{songName}\"?\n\n" +
+        if (!await GetMessageBox().AskYesNoAsync("Delete Entry", $"Do you really want to delete \"{upvotedSong.Name}\"?\n\n" +
             "This deletes the song entry AND the song file from the database and from all synchronized song libraries!"))
             return;
 
-        // Only delete files whose tags match this entry (a file with the same name but different
-        // album/artist tags is a different song). Entries without album/artist metadata (legacy entries)
-        // can only be identified by their file name.
-        var filesToDelete = new List<string>();
-        int skippedCopies = 0;
-        var candidates = Config.Data.SongLibraryPath != null
-            ? SongSyncService.FindSongFilesByName(Config.Data.SongLibraryPath, songName)
-            : new List<string>();
-        if (string.IsNullOrWhiteSpace(upvotedSong.Artist) && string.IsNullOrWhiteSpace(upvotedSong.Album))
+        var (error, skippedFiles) = await DeleteSongEntryAsync(upvotedSong);
+        if (error != null)
         {
-            filesToDelete.AddRange(candidates);
-        }
-        else
-        {
-            foreach (string candidate in candidates)
-            {
-                if (SongSyncService.SongFileMatchesEntry(candidate, upvotedSong))
-                    filesToDelete.Add(candidate);
-                else
-                    skippedCopies++;
-            }
-        }
-
-        // Commit point: the migration POST on the server. The server assigns the migration number and
-        // deletes the entry with the given SongId. If this fails, abort without changing anything locally,
-        // since migrations should only be done with a working server connection.
-        var createdMigration = await Task.Run(() =>
-            syncService.PostSongLibraryMigration(new SongLibraryMigration(songName, "", SongLibraryMigrationType.Delete)
-            {
-                SongId = targetSongId
-            }));
-
-        if (createdMigration == null)
-        {
-            GetMessageBox().Show("Delete aborted", "The sync server did not accept the deletion.\n\n" + syncService.State +
-                "\n\n(Songs can only be deleted while the connection to the sync server is up and their entry was synced)");
+            GetMessageBox().Show("Cant delete song", error);
             return;
         }
-
-        // Delete every copy of the file in the song library (there can be copies in multiple subfolders).
-        // If a copy is already gone (e.g. another client sharing the library deleted it), that counts as
-        // done. Only if all deletions went through is the migration state bumped, so a failed deletion
-        // is going to be retried automatically on the next sync.
-        try
-        {
-            foreach (string songFilePath in filesToDelete)
-            {
-                try
-                {
-                    File.Delete(songFilePath);
-                }
-                catch (Exception ex)
-                {
-                    if (!File.Exists(songFilePath))
-                        continue; // Another client already deleted this copy
-
-                    // The migration is already on the server, but the library migration state was not
-                    // bumped, so this deletion is going to be retried automatically on the next sync.
-                    GetMessageBox().Show("Delete incomplete", $"The server registered the deletion, but the file could not be deleted locally:\n{ex.Message}");
-                    return;
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            GetMessageBox().Show("Delete incomplete", $"The server registered the deletion, but the files could not be deleted locally:\n{ex.Message}");
-            return;
-        }
-
-        // Remove the local database entry (the server already deleted its copy of the row), plus its
-        // history entries and queued unsynced requests that can never succeed meaningfully anymore.
-        try
-        {
-            using var dbContext = dbWrapper.GetContext();
-            dbContext.RemoveUpvotedSongEntry(targetSongId);
-        }
-        catch (Exception ex)
-        {
-            GetMessageBox().Show("Delete incomplete", $"The files were deleted, but the local database could not be updated:\n{ex.Message}");
-            return;
-        }
-
-        // Update the in-memory available songs, play history and choosing list (the files are gone)
-        songPlaybackService.RemoveSongsByIds([targetSongId]);
-
-        // Remember the migration state so it is not applied again on the next sync. The migration response
-        // carries the account user id, which is recorded in the library config file as the library owner.
-        if (Config.Data.SongLibraryPath != null)
-            syncService.WriteSongLibraryMigrationState(Config.Data.SongLibraryPath, createdMigration.UserId, createdMigration.MigrationNumber);
 
         // If the library turned out to be registered for a different account, warn about it
+        var syncService = ServiceContainer.GetService<SongSyncService>();
         var ownerWarning = syncService.TakeSongLibraryOwnerWarning();
         if (ownerWarning != null)
             GetMessageBox().Show("Song library account warning", ownerWarning);
@@ -517,8 +461,8 @@ public partial class StatisticsView : UserControl
         // Refresh the statistics list (the row is gone)
         await ReloadSongsAsync();
 
-        GetMessageBox().Show("Delete successful", $"Successfully deleted \"{songName}\" from the database and the song libraries!" + (skippedCopies > 0
-            ? $"\n\nNote: {skippedCopies} file(s) with the old name were left alone, since their album/artist metadata did not match this song entry."
+        GetMessageBox().Show("Delete successful", $"Successfully deleted \"{upvotedSong.Name}\" from the database and the song libraries!" + (skippedFiles > 0
+            ? $"\n\nNote: {skippedFiles} file(s) with the old name were left alone, since their album/artist metadata did not match this song entry."
             : ""));
     }
 
@@ -531,12 +475,8 @@ public partial class StatisticsView : UserControl
 
     private async void Rename_Click(object? sender, RoutedEventArgs e)
     {
-        MessageBox GetMessageBox() => new((ex) => Console.WriteLine(ex), window, this);
-
         if (dataGrid?.SelectedItem is not StatisticsSongViewModel song)
             return;
-
-        var syncService = ServiceContainer.GetService<SongSyncService>();
 
         var availableSong = songPlaybackService.FindAvailableSong(song.SongId);
         if (availableSong == null)
@@ -551,12 +491,7 @@ public partial class StatisticsView : UserControl
             return;
         }
 
-        // Resolve the database entry (its Name is the file name including the extension)
-        UpvotedSong? upvotedSong;
-        using (var dbContext = dbWrapper.GetContext())
-        {
-            upvotedSong = dbContext.DumpUpvotedSongs().FirstOrDefault(x => x.SongId == song.SongId);
-        }
+        var upvotedSong = LoadUpvotedSong(song.SongId);
         if (upvotedSong == null)
         {
             GetMessageBox().Show("Cant rename song", "The database entry for this song was not found anymore!");
@@ -589,56 +524,280 @@ public partial class StatisticsView : UserControl
             return;
         }
 
-        // A migration refers to one specific upvotedSong entry (its SongId) - the row the user clicked on.
-        // Only rename files whose tags match this entry (a file with the same file name but different
-        // album/artist tags is a different song). Entries without album/artist metadata (legacy entries)
-        // can only be identified by their file name. This runs before the commit point POST, so no
-        // migration is created for a rename that cannot be applied locally.
-        if (upvotedSong.Name != oldName)
+        var (error, skippedCopies) = await RenameSongEntryAsync(upvotedSong, newName);
+        if (error != null)
         {
-            GetMessageBox().Show("Cant rename song", "The song entry changed in the meantime, please try again!");
+            GetMessageBox().Show("Cant rename song", error);
             return;
         }
-        Guid targetSongId = upvotedSong.SongId;
 
+        // If the library turned out to be registered for a different account, warn about it
+        var syncService = ServiceContainer.GetService<SongSyncService>();
+        var ownerWarning = syncService.TakeSongLibraryOwnerWarning();
+        if (ownerWarning != null)
+            GetMessageBox().Show("Song library account warning", ownerWarning);
+
+        // Refresh the statistics list (row name etc.), keeping the active search/column sort
+        await ReloadSongsAsync();
+
+        GetMessageBox().Show("Rename successful", $"Successfully renamed \"{oldName}\" to \"{newName}\"!" + (skippedCopies > 0
+            ? $"\n\nNote: {skippedCopies} file(s) with the old name were left alone, since their album/artist metadata did not match this song entry."
+            : ""));
+    }
+
+    // ---------- Bulk operations ----------
+
+    // Bulk rename of the selected rows: two pattern inputs (find/replace with a "*" wildcard, see
+    // BulkRenamePattern), a preview confirmation, then every matching song is renamed through the same
+    // per-entry flow as the single rename (server commit point per entry, files, database, state file).
+    // Entries that do not match the pattern or cannot be renamed are reported and skipped.
+    private async void BulkRename_Click(object? sender, RoutedEventArgs e)
+    {
+        var songs = GetSelectedSongs();
+        if (songs.Count == 0)
+            return;
+
+        var syncService = ServiceContainer.GetService<SongSyncService>();
+
+        string findPattern = await GetMessageBox().GetTextAsync(
+            "Bulk rename: search pattern\n\nUse \"*\" as wildcard for the part that changes, e.g. \"Artist - * - Album\"");
+        if (string.IsNullOrEmpty(findPattern))
+            return;
+        string replacePattern = await GetMessageBox().GetTextAsync(
+            "Bulk rename: replacement\n\nUse \"*\" to keep the wildcard part, e.g. \"Album - *\"");
+        string? patternError = BulkRenamePattern.Validate(findPattern, replacePattern);
+        if (patternError != null)
+        {
+            GetMessageBox().Show("Cant bulk rename", patternError);
+            return;
+        }
+
+        // Resolve the selected entries and compute their new file names up front, so entries that do not
+        // match the pattern or would produce invalid names are reported before anything changes.
+        var plans = new List<(UpvotedSong Row, string NewName)>();
+        var skipped = new List<string>();
+        using (var dbContext = dbWrapper.GetContext())
+        {
+            var allRows = dbContext.DumpUpvotedSongs();
+            foreach (var song in songs)
+            {
+                var row = allRows.FirstOrDefault(x => x.SongId == song.SongId);
+                if (row == null)
+                {
+                    skipped.Add($"\"{song.Name}\": database entry not found");
+                    continue;
+                }
+
+                if (BulkRenamePattern.Apply(Path.GetFileNameWithoutExtension(row.Name), findPattern, replacePattern) is not { } rawTitle)
+                {
+                    skipped.Add($"\"{song.Name}\": does not match the pattern");
+                    continue;
+                }
+
+                string? invalidReason = ValidateBulkRenameResult(row, rawTitle, out string newName);
+                if (invalidReason != null)
+                {
+                    skipped.Add($"\"{song.Name}\": {invalidReason}");
+                    continue;
+                }
+                plans.Add((row, newName));
+            }
+        }
+
+        if (plans.Count == 0)
+        {
+            GetMessageBox().Show("Cant bulk rename", "No selected song can be renamed with this pattern." +
+                (skipped.Count > 0 ? "\n\nSkipped:\n" + FormatList(skipped) : ""));
+            return;
+        }
+
+        var previewLines = plans.Take(15).Select(plan =>
+            $"\"{Path.GetFileNameWithoutExtension(plan.Row.Name)}\" -> \"{Path.GetFileNameWithoutExtension(plan.NewName)}\"");
+        string preview = string.Join("\n", previewLines);
+        if (plans.Count > 15)
+            preview += $"\n... and {plans.Count - 15} more";
+
+        string skipText = skipped.Count > 0 ? "\n\nSkipped:\n" + FormatList(skipped) : "";
+        if (!await GetMessageBox().AskYesNoAsync("Bulk rename", $"Rename {plans.Count} selected song(s)?\n\n{preview}{skipText}"))
+            return;
+
+        // Apply entry by entry - each rename goes through the same per-entry migration flow as a single
+        // rename. A failed entry is reported and skipped; already processed entries keep their new names
+        // (their migration state was bumped), the remaining ones can be retried in a later bulk run.
+        int renamed = 0;
+        var failures = new List<string>();
+        foreach (var plan in plans)
+        {
+            if (songPlaybackService.CurrentlyPlaying?.UpvotedSongId == plan.Row.SongId)
+            {
+                failures.Add($"\"{Path.GetFileNameWithoutExtension(plan.Row.Name)}\": is currently playing");
+                continue;
+            }
+
+            var (error, _) = await RenameSongEntryAsync(plan.Row, plan.NewName);
+            if (error != null)
+                failures.Add($"\"{Path.GetFileNameWithoutExtension(plan.Row.Name)}\": {error}");
+            else
+                renamed++;
+        }
+
+        // If the library turned out to be registered for a different account, warn about it
+        var ownerWarning = syncService.TakeSongLibraryOwnerWarning();
+        if (ownerWarning != null)
+            GetMessageBox().Show("Song library account warning", ownerWarning);
+
+        await ReloadSongsAsync();
+
+        GetMessageBox().Show("Bulk rename", BuildBulkResult("renamed", renamed, plans.Count, failures));
+    }
+
+    // Bulk delete of the selected rows: one confirmation, then every song is deleted through the same
+    // per-entry flow as the single delete. Entries that cannot be deleted are reported and skipped.
+    private async void BulkDelete_Click(object? sender, RoutedEventArgs e)
+    {
+        var songs = GetSelectedSongs();
+        if (songs.Count == 0)
+            return;
+
+        var rows = new List<UpvotedSong>();
+        using (var dbContext = dbWrapper.GetContext())
+        {
+            var allRows = dbContext.DumpUpvotedSongs();
+            foreach (var song in songs)
+            {
+                var row = allRows.FirstOrDefault(x => x.SongId == song.SongId);
+                if (row != null)
+                    rows.Add(row);
+            }
+        }
+        if (rows.Count == 0)
+        {
+            GetMessageBox().Show("Cant bulk delete", "The database entries of the selected songs were not found anymore!");
+            return;
+        }
+
+        if (!await GetMessageBox().AskYesNoAsync("Bulk delete", $"Do you really want to delete {rows.Count} selected songs?\n\n" +
+            "This deletes the song entries AND the song files from the database and from all synchronized song libraries!"))
+            return;
+
+        var syncService = ServiceContainer.GetService<SongSyncService>();
+        int deleted = 0;
+        var failures = new List<string>();
+        foreach (var row in rows)
+        {
+            if (songPlaybackService.CurrentlyPlaying?.UpvotedSongId == row.SongId)
+            {
+                failures.Add($"\"{Path.GetFileNameWithoutExtension(row.Name)}\": is currently playing");
+                continue;
+            }
+
+            var (error, _) = await DeleteSongEntryAsync(row);
+            if (error != null)
+                failures.Add($"\"{Path.GetFileNameWithoutExtension(row.Name)}\": {error}");
+            else
+                deleted++;
+        }
+
+        // If the library turned out to be registered for a different account, warn about it
+        var ownerWarning = syncService.TakeSongLibraryOwnerWarning();
+        if (ownerWarning != null)
+            GetMessageBox().Show("Song library account warning", ownerWarning);
+
+        await ReloadSongsAsync();
+
+        GetMessageBox().Show("Bulk delete", BuildBulkResult("deleted", deleted, rows.Count, failures));
+    }
+
+    // Validates the title produced by a bulk rename pattern and computes the resulting file name.
+    static string? ValidateBulkRenameResult(UpvotedSong row, string rawTitle, out string newName)
+    {
+        newName = "";
+        string newTitle = rawTitle.Trim();
+        if (newTitle.Length == 0)
+            return "the result is empty";
+        if (newTitle.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || newTitle.Contains('/') || newTitle.Contains('\\'))
+            return "the result contains invalid characters";
+        string extension = Path.GetExtension(row.Name);
+        newName = Path.HasExtension(newTitle) ? newTitle : newTitle + extension;
+        if (newName == row.Name)
+            return "the name does not change";
+        return null;
+    }
+
+    // Shortens a list of messages for a dialog, showing at most maxItems entries.
+    static string FormatList(IReadOnlyCollection<string> items, int maxItems = 10)
+    {
+        string text = string.Join("\n", items.Take(maxItems).Select(item => "- " + item));
+        return items.Count > maxItems ? text + $"\n- ... and {items.Count - maxItems} more" : text;
+    }
+
+    static string BuildBulkResult(string verb, int succeeded, int total, IReadOnlyCollection<string> failures)
+    {
+        string result = $"{succeeded} of {total} selected songs {verb}.";
+        if (failures.Count > 0)
+            result += $"\n\n{failures.Count} could not be processed:\n" + FormatList(failures);
+        return result;
+    }
+
+    static void RollbackFileRenames(List<(string OldPath, string NewPath)> renamedFiles)
+    {
+        for (int i = renamedFiles.Count - 1; i >= 0; i--)
+        {
+            try
+            {
+                if (File.Exists(renamedFiles[i].NewPath) && !File.Exists(renamedFiles[i].OldPath))
+                    File.Move(renamedFiles[i].NewPath, renamedFiles[i].OldPath);
+            }
+            catch { }
+        }
+    }
+
+    /// <summary>
+    /// Renames one song entry (the per-entry flow behind the single rename and the bulk rename menu
+    /// entries): preflights the library files, posts the migration (the commit point on the server),
+    /// renames all matching file copies, updates the local database row and the in-memory song lists,
+    /// and bumps the library migration state. Returns null on success, otherwise an error message.
+    /// skippedCopies counts same-named files that were left alone because their album/artist metadata
+    /// does not match the entry.
+    /// </summary>
+    async Task<(string? Error, int SkippedCopies)> RenameSongEntryAsync(UpvotedSong row, string newName)
+    {
+        var syncService = ServiceContainer.GetService<SongSyncService>();
+        string oldName = row.Name;
+
+        // Only rename files whose tags match this entry (a file with the same file name but different
+        // album/artist tags is a different song). Entries without album/artist metadata (legacy entries)
+        // can only be identified by their file name.
         var filesToRename = new List<string>();
         int skippedCopies = 0;
         var candidates = Config.Data.SongLibraryPath != null
             ? SongSyncService.FindSongFilesByName(Config.Data.SongLibraryPath, oldName)
             : new List<string>();
-        if (string.IsNullOrWhiteSpace(upvotedSong.Artist) && string.IsNullOrWhiteSpace(upvotedSong.Album))
+        if (string.IsNullOrWhiteSpace(row.Artist) && string.IsNullOrWhiteSpace(row.Album))
         {
-            // The entry carries no album/artist info: the file name is all the identity it has.
             filesToRename.AddRange(candidates);
         }
         else
         {
             foreach (string candidate in candidates)
             {
-                if (SongSyncService.SongFileMatchesEntry(candidate, upvotedSong))
+                if (SongSyncService.SongFileMatchesEntry(candidate, row))
                     filesToRename.Add(candidate);
                 else
                     skippedCopies++;
             }
         }
         if (filesToRename.Count == 0)
-        {
-            GetMessageBox().Show("Cant rename song",
-                "No file of this song could be found in the song library.\n\n" +
+            return ("No file of this song could be found in the song library.\n\n" +
                 (skippedCopies > 0
                     ? "Files with this name exist, but their album/artist metadata does not match this song entry, so they were not renamed."
-                    : "Files with this name exist, but they could not be read or matched to this song entry."));
-            return;
-        }
+                    : "Files with this name exist, but they could not be read or matched to this song entry."), skippedCopies);
 
         foreach (string oldFilePath in filesToRename)
         {
             string collidingTargetPath = Path.Combine(Path.GetDirectoryName(oldFilePath) ?? "", newName);
             if (File.Exists(collidingTargetPath) && File.Exists(oldFilePath))
-            {
-                GetMessageBox().Show("Cant rename song", $"A file called \"{newName}\" already exists in the song library!");
-                return;
-            }
+                return ($"A file called \"{newName}\" already exists in the song library!", skippedCopies);
         }
 
         // Commit point: the migration POST on the server. The server assigns the migration number and
@@ -647,15 +806,12 @@ public partial class StatisticsView : UserControl
         var createdMigration = await Task.Run(() =>
             syncService.PostSongLibraryMigration(new SongLibraryMigration(oldName, newName, SongLibraryMigrationType.Rename)
             {
-                SongId = targetSongId
+                SongId = row.SongId
             }));
 
         if (createdMigration == null)
-        {
-            GetMessageBox().Show("Rename aborted", "The sync server did not accept the rename.\n\n" + syncService.State +
-                "\n\n(Songs can only be renamed while the connection to the sync server is up and their entry was synced)");
-            return;
-        }
+            return ("The sync server did not accept the rename.\n\n" + syncService.State +
+                "\n\n(Songs can only be renamed while the connection to the sync server is up and their entry was synced)", skippedCopies);
 
         // Rename every copy of the file in the song library (there can be copies in multiple subfolders).
         // If a copy is already gone and its target already exists, another client (e.g. sharing the library
@@ -673,8 +829,7 @@ public partial class StatisticsView : UserControl
                     {
                         // A different file with the target name is in the way (appeared since the pre-check).
                         RollbackFileRenames(renamedFiles);
-                        GetMessageBox().Show("Cant rename song", $"A file called \"{newName}\" already exists in the song library!");
-                        return;
+                        return ($"A file called \"{newName}\" already exists in the song library!", skippedCopies);
                     }
                     renamedFiles.Add((oldFilePath, newFilePath)); // Another client already renamed this copy
                     continue;
@@ -687,8 +842,7 @@ public partial class StatisticsView : UserControl
         {
             // The migration is already on the server, but the library migration state was not bumped, so the
             // remaining renames are going to be retried automatically on the next sync.
-            GetMessageBox().Show("Rename incomplete", $"The server registered the rename, but some files could not be renamed locally:\n{ex.Message}");
-            return;
+            return ("The server registered the rename, but some files could not be renamed locally:\n" + ex.Message, skippedCopies);
         }
 
         // Update the local database entry (the server already renamed its copy of the row), plus any queued
@@ -697,16 +851,15 @@ public partial class StatisticsView : UserControl
         try
         {
             using var dbContext = dbWrapper.GetContext();
-            var songIdsToRename = new[] { targetSongId };
-            var rowsToRename = dbContext.DumpUpvotedSongs().Where(x => x.SongId == targetSongId).ToArray();
+            var songIdsToRename = new[] { row.SongId };
+            var rowsToRename = dbContext.DumpUpvotedSongs().Where(x => x.SongId == row.SongId).ToArray();
             foreach (var rowToRename in rowsToRename)
             {
                 if (dbContext.DumpUpvotedSongs().Any(x => x.SongId != rowToRename.SongId && x.Name == newName && x.Artist == rowToRename.Artist && x.Album == rowToRename.Album))
                 {
                     // Target name already taken by a different entry, roll the file renames back.
                     RollbackFileRenames(renamedFiles);
-                    GetMessageBox().Show("Cant rename song", "A song with that name already exists!");
-                    return;
+                    return ("A song with that name already exists!", skippedCopies);
                 }
                 rowToRename.Name = newName;
             }
@@ -716,8 +869,7 @@ public partial class StatisticsView : UserControl
         catch (Exception ex)
         {
             RollbackFileRenames(renamedFiles);
-            GetMessageBox().Show("Cant rename song", $"Could not update the local database:\n{ex.Message}");
-            return;
+            return ("Could not update the local database:\n" + ex.Message, skippedCopies);
         }
 
         // Update the in-memory available songs, play history and choosing list (the files moved)
@@ -728,29 +880,99 @@ public partial class StatisticsView : UserControl
         if (Config.Data.SongLibraryPath != null)
             syncService.WriteSongLibraryMigrationState(Config.Data.SongLibraryPath, createdMigration.UserId, createdMigration.MigrationNumber);
 
-        // If the library turned out to be registered for a different account, warn about it
-        var ownerWarning = syncService.TakeSongLibraryOwnerWarning();
-        if (ownerWarning != null)
-            GetMessageBox().Show("Song library account warning", ownerWarning);
-
-        // Refresh the statistics list (row name etc.), keeping the active search/column sort
-        await ReloadSongsAsync();
-
-        GetMessageBox().Show("Rename successful", $"Successfully renamed \"{oldName}\" to \"{newName}\"!" + (skippedCopies > 0
-            ? $"\n\nNote: {skippedCopies} file(s) with the old name were left alone, since their album/artist metadata did not match this song entry."
-            : ""));
+        return (null, skippedCopies);
     }
 
-    static void RollbackFileRenames(List<(string OldPath, string NewPath)> renamedFiles)
+    /// <summary>
+    /// Deletes one song entry (the per-entry flow behind the single delete and the bulk delete menu
+    /// entries): posts the delete migration (the commit point on the server), deletes the matching file
+    /// copies, removes the entry (with history and queued requests) from the local database and the
+    /// in-memory song lists, and bumps the library migration state. Returns null on success, otherwise an
+    /// error message. skippedFiles counts same-named files that were left alone because their
+    /// album/artist metadata does not match the entry.
+    /// </summary>
+    async Task<(string? Error, int SkippedFiles)> DeleteSongEntryAsync(UpvotedSong row)
     {
-        for (int i = renamedFiles.Count - 1; i >= 0; i--)
+        var syncService = ServiceContainer.GetService<SongSyncService>();
+        string songName = row.Name;
+
+        // Only delete files whose tags match this entry (a file with the same name but different
+        // album/artist tags is a different song). Entries without album/artist metadata (legacy entries)
+        // can only be identified by their file name.
+        var filesToDelete = new List<string>();
+        int skippedFiles = 0;
+        var candidates = Config.Data.SongLibraryPath != null
+            ? SongSyncService.FindSongFilesByName(Config.Data.SongLibraryPath, songName)
+            : new List<string>();
+        if (string.IsNullOrWhiteSpace(row.Artist) && string.IsNullOrWhiteSpace(row.Album))
+        {
+            filesToDelete.AddRange(candidates);
+        }
+        else
+        {
+            foreach (string candidate in candidates)
+            {
+                if (SongSyncService.SongFileMatchesEntry(candidate, row))
+                    filesToDelete.Add(candidate);
+                else
+                    skippedFiles++;
+            }
+        }
+
+        // Commit point: the migration POST on the server. The server assigns the migration number and
+        // deletes the entry with the given SongId. If this fails, abort without changing anything locally,
+        // since migrations should only be done with a working server connection.
+        var createdMigration = await Task.Run(() =>
+            syncService.PostSongLibraryMigration(new SongLibraryMigration(songName, "", SongLibraryMigrationType.Delete)
+            {
+                SongId = row.SongId
+            }));
+
+        if (createdMigration == null)
+            return ("The sync server did not accept the deletion.\n\n" + syncService.State +
+                "\n\n(Songs can only be deleted while the connection to the sync server is up and their entry was synced)", skippedFiles);
+
+        // Delete every copy of the file in the song library (there can be copies in multiple subfolders).
+        // If a copy is already gone (e.g. another client sharing the library deleted it), that counts as
+        // done. Only if all deletions went through is the migration state bumped, so a failed deletion
+        // is going to be retried automatically on the next sync.
+        foreach (string songFilePath in filesToDelete)
         {
             try
             {
-                if (File.Exists(renamedFiles[i].NewPath) && !File.Exists(renamedFiles[i].OldPath))
-                    File.Move(renamedFiles[i].NewPath, renamedFiles[i].OldPath);
+                File.Delete(songFilePath);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                if (!File.Exists(songFilePath))
+                    continue; // Another client already deleted this copy
+
+                // The migration is already on the server, but the library migration state was not
+                // bumped, so this deletion is going to be retried automatically on the next sync.
+                return ("The server registered the deletion, but the file could not be deleted locally:\n" + ex.Message, skippedFiles);
+            }
         }
+
+        // Remove the local database entry (the server already deleted its copy of the row), plus its
+        // history entries and queued unsynced requests that can never succeed meaningfully anymore.
+        try
+        {
+            using var dbContext = dbWrapper.GetContext();
+            dbContext.RemoveUpvotedSongEntry(row.SongId);
+        }
+        catch (Exception ex)
+        {
+            return ("The files were deleted, but the local database could not be updated:\n" + ex.Message, skippedFiles);
+        }
+
+        // Update the in-memory available songs, play history and choosing list (the files are gone)
+        songPlaybackService.RemoveSongsByIds([row.SongId]);
+
+        // Remember the migration state so it is not applied again on the next sync. The migration response
+        // carries the account user id, which is recorded in the library config file as the library owner.
+        if (Config.Data.SongLibraryPath != null)
+            syncService.WriteSongLibraryMigrationState(Config.Data.SongLibraryPath, createdMigration.UserId, createdMigration.MigrationNumber);
+
+        return (null, skippedFiles);
     }
 }

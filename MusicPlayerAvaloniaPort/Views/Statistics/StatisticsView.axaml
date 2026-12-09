@@ -50,6 +50,7 @@
             Grid.Row="1"
             ItemsSource="{Binding StatisticsSongVMs}"
             IsReadOnly="True"
+            SelectionMode="Extended"
             Sorting="DataGrid_Sorting"
             VerticalScrollBarVisibility="Visible">
             <DataGrid.Columns>
@@ -110,6 +111,15 @@
                     <Separator />
                     <MenuItem Click="Rename_Click" Header="Rename Entry and File" />
                     <MenuItem Click="DeleteEntry_Click" Header="Delete Entry and File" />
+                    <Separator />
+                    <MenuItem
+                        Name="BulkRenameMenuItem"
+                        Click="BulkRename_Click"
+                        Header="Bulk Rename Selected" />
+                    <MenuItem
+                        Name="BulkDeleteMenuItem"
+                        Click="BulkDelete_Click"
+                        Header="Bulk Delete Selected" />
                 </ContextMenu>
             </DataGrid.ContextMenu>
         </DataGrid>
