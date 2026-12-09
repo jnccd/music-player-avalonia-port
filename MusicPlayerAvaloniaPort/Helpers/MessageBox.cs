@@ -60,7 +60,7 @@ public class MessageBox(Action<Exception>? OnError, Window? OriginWindow, Contro
         {
             if (Globals.IsDesktop && !AlwaysAsFlyout)
             {
-                return await ShowTextInputWindowAsync(title, TakeFocus, initialText);
+                return await ShowTextInputWindowAsync(title, TakeFocus, initialText) ?? "";
             }
             else
             {
@@ -71,6 +71,28 @@ public class MessageBox(Action<Exception>? OnError, Window? OriginWindow, Contro
         {
             OnError?.Invoke(ex);
             return "";
+        }
+    }
+
+    // Like GetTextAsync, but an empty input and a cancelled dialog are told apart: pressing OK with an
+    // empty box returns "", closing the dialog without pressing OK (window X, Escape) returns null.
+    public async Task<string?> GetTextOrCancelAsync(string title, bool AlwaysAsFlyout = false, bool TakeFocus = true, string initialText = "")
+    {
+        try
+        {
+            if (Globals.IsDesktop && !AlwaysAsFlyout)
+            {
+                return await ShowTextInputWindowAsync(title, TakeFocus, initialText);
+            }
+            else
+            {
+                throw new NotImplementedException();
+            }
+        }
+        catch (Exception ex)
+        {
+            OnError?.Invoke(ex);
+            return null;
         }
     }
 
@@ -94,9 +116,31 @@ public class MessageBox(Action<Exception>? OnError, Window? OriginWindow, Contro
         }
     }
 
-    private async Task<string> ShowTextInputWindowAsync(string title, bool TakeFocus = true, string initialText = "")
+    // Yes / No / Cancel prompt: true = yes, false = no, null = cancelled (dialog closed without a
+    // choice), so flows where "no" is a real decision can still be aborted safely.
+    public async Task<bool?> AskYesNoCancelAsync(string title, string message, bool AlwaysAsFlyout = false, bool TakeFocus = true)
     {
-        var tcs = new TaskCompletionSource<string>();
+        try
+        {
+            if (Globals.IsDesktop && !AlwaysAsFlyout)
+            {
+                return await ShowYesNoCancelWindowAsync(title, message, TakeFocus);
+            }
+            else
+            {
+                throw new NotImplementedException();
+            }
+        }
+        catch (Exception ex)
+        {
+            OnError?.Invoke(ex);
+            return null;
+        }
+    }
+
+    private async Task<string?> ShowTextInputWindowAsync(string title, bool TakeFocus = true, string initialText = "")
+    {
+        var tcs = new TaskCompletionSource<string?>();
 
         var button = new Button
         {
@@ -152,8 +196,9 @@ public class MessageBox(Action<Exception>? OnError, Window? OriginWindow, Contro
         {
             returnAction();
         };
-        // Closing the window without pressing OK (window X, Escape, ...) counts as cancelling the input.
-        currentWindow.Closed += (s, e) => tcs.TrySetResult("");
+        // Closing the window without pressing OK (window X, Escape, ...) counts as cancelling the input
+        // and is reported as null, so callers can tell it apart from an empty confirmed input.
+        currentWindow.Closed += (s, e) => tcs.TrySetResult(null);
 
         currentWindow.ShowActivated = TakeFocus;
         // Focus the text box as soon as the dialog opens so the user can start typing right away.
@@ -235,6 +280,76 @@ public class MessageBox(Action<Exception>? OnError, Window? OriginWindow, Contro
         noButton.Click += (s, e) => closeWithResult(false);
         // Closing the window without pressing a button counts as "No"
         currentWindow.Closed += (s, e) => tcs.TrySetResult(false);
+
+        currentWindow.ShowActivated = TakeFocus;
+        await currentWindow.ShowDialog(OriginWindow!);
+
+        return await tcs.Task;
+    }
+
+    private async Task<bool?> ShowYesNoCancelWindowAsync(string title, string message, bool TakeFocus = true)
+    {
+        var tcs = new TaskCompletionSource<bool?>();
+
+        // Like the message popup a read-only TextBox, so a long message can be selected and copied.
+        var textBox = new TextBox
+        {
+            Text = message,
+            IsReadOnly = true,
+            AcceptsReturn = true,
+            TextWrapping = Avalonia.Media.TextWrapping.Wrap,
+            HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Stretch,
+            VerticalAlignment = Avalonia.Layout.VerticalAlignment.Stretch,
+            VerticalContentAlignment = Avalonia.Layout.VerticalAlignment.Center
+        };
+        var yesButton = new Button { Content = "Yes", Width = 100, Height = 30 };
+        var noButton = new Button { Content = "No", Width = 100, Height = 30 };
+        var cancelButton = new Button { Content = "Cancel", Width = 100, Height = 30 };
+        var buttonStack = new StackPanel
+        {
+            Orientation = Avalonia.Layout.Orientation.Horizontal,
+            Spacing = 10,
+            HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Center,
+            VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center
+        };
+        buttonStack.Children.Add(yesButton);
+        buttonStack.Children.Add(noButton);
+        buttonStack.Children.Add(cancelButton);
+
+        var grid = new Grid
+        {
+            Margin = new Thickness(10),
+            RowDefinitions =
+            {
+                new RowDefinition { Height = GridLength.Star },
+                new RowDefinition { Height = new GridLength(40) },
+            }
+        };
+        grid.Children.Add(textBox);
+        grid.Children.Add(buttonStack);
+        Grid.SetRow(grid.Children[0], 0);
+        Grid.SetRow(grid.Children[1], 1);
+
+        currentWindow?.Close();
+        currentWindow = new Window
+        {
+            Title = title,
+            Content = grid,
+            Width = 450,
+            Height = 190,
+            Padding = new Thickness(10),
+        };
+
+        void closeWithResult(bool? result)
+        {
+            currentWindow?.Close();
+            tcs.TrySetResult(result);
+        }
+        yesButton.Click += (s, e) => closeWithResult(true);
+        noButton.Click += (s, e) => closeWithResult(false);
+        cancelButton.Click += (s, e) => closeWithResult(null);
+        // Closing the window without pressing a button counts as cancelling the prompt.
+        currentWindow.Closed += (s, e) => tcs.TrySetResult(null);
 
         currentWindow.ShowActivated = TakeFocus;
         await currentWindow.ShowDialog(OriginWindow!);

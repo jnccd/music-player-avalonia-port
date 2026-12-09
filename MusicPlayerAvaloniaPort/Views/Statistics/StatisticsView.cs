@@ -561,10 +561,14 @@ public partial class StatisticsView : UserControl
 
         // Wildcard patterns are the simple option; regular expressions are offered for the cases where
         // the varying part cannot be described with a single "*" (alternations, repetition, ...).
-        bool useRegex = await GetMessageBox().AskYesNoAsync("Bulk rename",
+        // Cancel (or closing the prompt) aborts the whole bulk rename.
+        bool? regexChoice = await GetMessageBox().AskYesNoCancelAsync("Bulk rename",
             "Treat the patterns as regular expressions?\n\n" +
             "No  = simple wildcard (\"*\" matches any text), e.g. \"Artist - * - Album\"\n" +
             "Yes = .NET regular expressions (replacement may use $1, ${name}, ...), e.g. \"^Artist - (.*) - Album$\"");
+        if (regexChoice == null)
+            return;
+        bool useRegex = regexChoice.Value;
         List<string> selectedTitles = songs.Select(song => song.Name).ToList();
 
         // Pre-fill the search pattern with the common prefix/suffix of the selected titles, so a quick
@@ -572,17 +576,25 @@ public partial class StatisticsView : UserControl
         string suggestedFind = useRegex
             ? BulkRenamePattern.SuggestRegexPattern(selectedTitles)
             : BulkRenamePattern.SuggestFindPattern(selectedTitles);
-        string findPattern = await GetMessageBox().GetTextAsync(
+        string? findPattern = await GetMessageBox().GetTextOrCancelAsync(
             useRegex
                 ? "Bulk rename: search pattern (regular expression)\n\nThe pattern is matched against the song title; capture groups are available to the replacement"
                 : "Bulk rename: search pattern\n\nUse \"*\" as wildcard for the part that changes, e.g. \"Artist - * - Album\"",
             initialText: suggestedFind);
+        if (findPattern == null)
+            return; // cancelled
         if (string.IsNullOrEmpty(findPattern))
+        {
+            GetMessageBox().Show("Cant bulk rename", "The search pattern must not be empty.");
             return;
-        string replacePattern = await GetMessageBox().GetTextAsync(
+        }
+        string? replacePatternInput = await GetMessageBox().GetTextOrCancelAsync(
             useRegex
                 ? "Bulk rename: replacement (regular expression)\n\nUse $1, $2, ${name}, ... to insert captured groups"
                 : "Bulk rename: replacement\n\nUse \"*\" to keep the wildcard part, e.g. \"Album - *\"");
+        if (replacePatternInput == null)
+            return; // cancelled
+        string replacePattern = replacePatternInput;
         string? patternError = useRegex
             ? BulkRenamePattern.ValidateRegex(findPattern, replacePattern)
             : BulkRenamePattern.Validate(findPattern, replacePattern);
@@ -739,8 +751,24 @@ public partial class StatisticsView : UserControl
         string newTitle = rawTitle.Trim();
         if (newTitle.Length == 0)
             return "the result is empty";
-        if (newTitle.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || newTitle.Contains('/') || newTitle.Contains('\\'))
-            return "the result contains invalid characters";
+
+        // Report which characters are actually the problem (a Windows file name cannot contain
+        // < > : " / \ | ? *; everything else, including accented letters and the full-width look-alike
+        // characters commonly used in music library names, is fine).
+        var invalidCharacters = new List<string>();
+        foreach (char c in newTitle)
+        {
+            if (Array.IndexOf(Path.GetInvalidFileNameChars(), c) >= 0 || c == '/' || c == '\\')
+            {
+                string display = c < 32 ? "\\u" + ((int)c).ToString("X4") : "'" + c + "'";
+                if (!invalidCharacters.Contains(display))
+                    invalidCharacters.Add(display);
+            }
+        }
+        if (invalidCharacters.Count > 0)
+            return "the result contains invalid filename characters: " + string.Join(" ", invalidCharacters) +
+                " (Windows forbids < > : \" / \\ | ? * - use a look-alike like \u2236 or \u29F8 if one is really needed)";
+
         string extension = Path.GetExtension(row.Name);
         newName = Path.HasExtension(newTitle) ? newTitle : newTitle + extension;
         if (newName == row.Name)
