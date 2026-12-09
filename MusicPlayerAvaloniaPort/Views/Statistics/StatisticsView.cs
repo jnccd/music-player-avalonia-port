@@ -559,8 +559,12 @@ public partial class StatisticsView : UserControl
 
         var syncService = ServiceContainer.GetService<SongSyncService>();
 
+        // Pre-fill the search pattern with the common prefix/suffix of the selected titles, so a quick
+        // common rename ("Artist - * - Album") usually only needs the replacement pattern typed.
+        string suggestedFind = BulkRenamePattern.SuggestFindPattern(songs.Select(song => song.Name).ToList());
         string findPattern = await GetMessageBox().GetTextAsync(
-            "Bulk rename: search pattern\n\nUse \"*\" as wildcard for the part that changes, e.g. \"Artist - * - Album\"");
+            "Bulk rename: search pattern\n\nUse \"*\" as wildcard for the part that changes, e.g. \"Artist - * - Album\"",
+            initialText: suggestedFind);
         if (string.IsNullOrEmpty(findPattern))
             return;
         string replacePattern = await GetMessageBox().GetTextAsync(

@@ -54,13 +54,13 @@ public class MessageBox(Action<Exception>? OnError, Window? OriginWindow, Contro
         }
     }
 
-    public async Task<string> GetTextAsync(string title, bool AlwaysAsFlyout = false, bool TakeFocus = true)
+    public async Task<string> GetTextAsync(string title, bool AlwaysAsFlyout = false, bool TakeFocus = true, string initialText = "")
     {
         try
         {
             if (Globals.IsDesktop && !AlwaysAsFlyout)
             {
-                return await ShowTextInputWindowAsync(title, TakeFocus);
+                return await ShowTextInputWindowAsync(title, TakeFocus, initialText);
             }
             else
             {
@@ -94,7 +94,7 @@ public class MessageBox(Action<Exception>? OnError, Window? OriginWindow, Contro
         }
     }
 
-    private async Task<string> ShowTextInputWindowAsync(string title, bool TakeFocus = true)
+    private async Task<string> ShowTextInputWindowAsync(string title, bool TakeFocus = true, string initialText = "")
     {
         var tcs = new TaskCompletionSource<string>();
 
@@ -110,7 +110,7 @@ public class MessageBox(Action<Exception>? OnError, Window? OriginWindow, Contro
         };
         var textBox = new TextBox
         {
-            Text = "",
+            Text = initialText,
         };
         var grid = new Grid
         {
